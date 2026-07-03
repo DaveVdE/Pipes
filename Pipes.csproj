@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Pipes</AssemblyName>
+    <RootNamespace>Pipes</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    <PackageReference Include="Vortice.Mathematics" Version="2.1.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Shaders\**">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- A .scr is byte-identical to a .exe; renaming the built apphost turns this into
+       a real, directly runnable Windows screensaver with no separate .exe left behind. -->
+  <Target Name="RenameExeToScr" AfterTargets="CopyFilesToOutputDirectory">
+    <!-- $(TargetPath) is the managed Pipes.dll, not the native apphost: the apphost is a
+         separate output copied to $(TargetDir)$(TargetName).exe. Only the .exe gets renamed;
+         Pipes.dll (and its .deps.json/.runtimeconfig.json) must stay put next to it. -->
+    <Move SourceFiles="$(TargetDir)$(TargetName).exe" DestinationFiles="$(TargetDir)$(TargetName).scr" />
+  </Target>
+
+</Project>
