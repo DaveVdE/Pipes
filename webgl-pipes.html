@@ -1,0 +1,854 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3D Pipes (WebGL)</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+"use strict";
+
+/* ---------------------------------------------------------------------- */
+/* Minimal column-major mat4 / vec3 math (GL convention: M * v)           */
+/* ---------------------------------------------------------------------- */
+
+function mat4Identity() {
+  return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+}
+
+function mat4Multiply(a, b) {
+  // returns a * b (column-major)
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      out[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  return out;
+}
+
+function mat4Translate(x, y, z) {
+  const m = mat4Identity();
+  m[12] = x; m[13] = y; m[14] = z;
+  return m;
+}
+
+function mat4Scale(x, y, z) {
+  const m = mat4Identity();
+  m[0] = x; m[5] = y; m[10] = z;
+  return m;
+}
+
+function mat4RotationX(theta) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const m = mat4Identity();
+  m[5] = c; m[6] = s; m[9] = -s; m[10] = c;
+  return m;
+}
+
+function mat4RotationY(theta) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const m = mat4Identity();
+  m[0] = c; m[2] = -s; m[8] = s; m[10] = c;
+  return m;
+}
+
+function mat4LookAt(eye, target, up) {
+  const z = vec3Normalize(vec3Sub(eye, target)); // camera looks down -z
+  const x = vec3Normalize(vec3Cross(up, z));
+  const y = vec3Cross(z, x);
+  const m = mat4Identity();
+  m[0] = x[0]; m[4] = x[1]; m[8] = x[2]; m[12] = -vec3Dot(x, eye);
+  m[1] = y[0]; m[5] = y[1]; m[9] = y[2]; m[13] = -vec3Dot(y, eye);
+  m[2] = z[0]; m[6] = z[1]; m[10] = z[2]; m[14] = -vec3Dot(z, eye);
+  m[3] = 0; m[7] = 0; m[11] = 0; m[15] = 1;
+  return m;
+}
+
+function mat4Perspective(fovYRadians, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovYRadians / 2);
+  const m = new Float32Array(16);
+  m[0] = f / aspect;
+  m[5] = f;
+  m[10] = (far + near) / (near - far);
+  m[11] = -1;
+  m[14] = (2 * far * near) / (near - far);
+  return m;
+}
+
+function vec3Sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function vec3Cross(a, b) {
+  return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+function vec3Dot(a, b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
+function vec3Length(a) { return Math.sqrt(vec3Dot(a,a)); }
+function vec3Normalize(a) {
+  const l = vec3Length(a) || 1;
+  return [a[0]/l, a[1]/l, a[2]/l];
+}
+
+/* ---------------------------------------------------------------------- */
+/* Mesh generation (mirrors Geometry/MeshFactory.cs)                      */
+/* ---------------------------------------------------------------------- */
+
+function createCylinderMesh(segments = 16) {
+  const vertices = []; // interleaved position(3) + normal(3)
+  const indices = [];
+
+  for (let ring = 0; ring < 2; ring++) {
+    const z = ring;
+    for (let i = 0; i < segments; i++) {
+      const angle = (2 * Math.PI * i) / segments;
+      const x = Math.cos(angle), y = Math.sin(angle);
+      vertices.push(x, y, z, x, y, 0);
+    }
+  }
+
+  for (let i = 0; i < segments; i++) {
+    const next = (i + 1) % segments;
+    const bottomA = i, bottomB = next;
+    const topA = segments + i, topB = segments + next;
+    indices.push(bottomA, topA, bottomB);
+    indices.push(bottomB, topA, topB);
+  }
+
+  return { vertices: new Float32Array(vertices), indices: new Uint16Array(indices) };
+}
+
+function createSphereMesh(latSegments = 12, lonSegments = 16) {
+  const vertices = [];
+  const indices = [];
+
+  for (let lat = 0; lat <= latSegments; lat++) {
+    const theta = (Math.PI * lat) / latSegments;
+    const sinTheta = Math.sin(theta), cosTheta = Math.cos(theta);
+    for (let lon = 0; lon <= lonSegments; lon++) {
+      const phi = (2 * Math.PI * lon) / lonSegments;
+      const sinPhi = Math.sin(phi), cosPhi = Math.cos(phi);
+      const nx = sinTheta * cosPhi, ny = cosTheta, nz = sinTheta * sinPhi;
+      vertices.push(nx, ny, nz, nx, ny, nz);
+    }
+  }
+
+  const rowStride = lonSegments + 1;
+  for (let lat = 0; lat < latSegments; lat++) {
+    for (let lon = 0; lon < lonSegments; lon++) {
+      const a = lat * rowStride + lon;
+      const b = a + rowStride;
+      const c = a + 1;
+      const d = b + 1;
+      indices.push(a, b, c);
+      indices.push(c, b, d);
+    }
+  }
+
+  return { vertices: new Float32Array(vertices), indices: new Uint16Array(indices) };
+}
+
+/* ---------------------------------------------------------------------- */
+/* Simulation (mirrors Simulation/*.cs)                                   */
+/* ---------------------------------------------------------------------- */
+
+const PALETTE = [
+  [0.85, 0.15, 0.15], // red
+  [0.15, 0.70, 0.20], // green
+  [0.15, 0.35, 0.90], // blue
+  [0.90, 0.80, 0.10], // yellow
+  [0.80, 0.15, 0.75], // magenta
+  [0.15, 0.75, 0.80], // cyan
+  [0.90, 0.50, 0.10], // orange
+  [0.55, 0.20, 0.85], // purple
+];
+
+// Direction3: index -> offset / rotation matrix
+const DIR_PLUS_X = 0, DIR_MINUS_X = 1, DIR_PLUS_Y = 2, DIR_MINUS_Y = 3, DIR_PLUS_Z = 4, DIR_MINUS_Z = 5;
+const ALL_DIRECTIONS = [DIR_PLUS_X, DIR_MINUS_X, DIR_PLUS_Y, DIR_MINUS_Y, DIR_PLUS_Z, DIR_MINUS_Z];
+
+const DIR_OFFSET = {
+  [DIR_PLUS_X]: [1, 0, 0], [DIR_MINUS_X]: [-1, 0, 0],
+  [DIR_PLUS_Y]: [0, 1, 0], [DIR_MINUS_Y]: [0, -1, 0],
+  [DIR_PLUS_Z]: [0, 0, 1], [DIR_MINUS_Z]: [0, 0, -1],
+};
+
+const DIR_OPPOSITE = {
+  [DIR_PLUS_X]: DIR_MINUS_X, [DIR_MINUS_X]: DIR_PLUS_X,
+  [DIR_PLUS_Y]: DIR_MINUS_Y, [DIR_MINUS_Y]: DIR_PLUS_Y,
+  [DIR_PLUS_Z]: DIR_MINUS_Z, [DIR_MINUS_Z]: DIR_PLUS_Z,
+};
+
+function dirPerpendicular(direction) {
+  const opposite = DIR_OPPOSITE[direction];
+  return ALL_DIRECTIONS.filter(d => d !== direction && d !== opposite);
+}
+
+function dirRotationMatrix(direction) {
+  switch (direction) {
+    case DIR_PLUS_Z: return mat4Identity();
+    case DIR_MINUS_Z: return mat4RotationY(Math.PI);
+    case DIR_PLUS_X: return mat4RotationY(Math.PI / 2);
+    case DIR_MINUS_X: return mat4RotationY(-Math.PI / 2);
+    case DIR_PLUS_Y: return mat4RotationX(-Math.PI / 2);
+    case DIR_MINUS_Y: return mat4RotationX(Math.PI / 2);
+  }
+}
+
+function shuffle(array) {
+  for (let i = array.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [array[i], array[j]] = [array[j], array[i]];
+  }
+  return array;
+}
+
+class GridOccupancy {
+  constructor(sizeX, sizeY, sizeZ, cellSize) {
+    this.sizeX = sizeX; this.sizeY = sizeY; this.sizeZ = sizeZ; this.cellSize = cellSize;
+    this.occupied = new Uint8Array(sizeX * sizeY * sizeZ);
+  }
+  index(cell) { return cell[0] + this.sizeX * (cell[1] + this.sizeY * cell[2]); }
+  isInBounds(cell) {
+    return cell[0] >= 0 && cell[0] < this.sizeX &&
+           cell[1] >= 0 && cell[1] < this.sizeY &&
+           cell[2] >= 0 && cell[2] < this.sizeZ;
+  }
+  isOccupied(cell) { return this.occupied[this.index(cell)] !== 0; }
+  occupy(cell) { this.occupied[this.index(cell)] = 1; }
+  clear() { this.occupied.fill(0); }
+  cellToWorld(cell) {
+    const x = (cell[0] - (this.sizeX - 1) / 2) * this.cellSize;
+    const y = (cell[1] - (this.sizeY - 1) / 2) * this.cellSize;
+    const z = (cell[2] - (this.sizeZ - 1) / 2) * this.cellSize;
+    return [x, y, z];
+  }
+  randomCell() {
+    return [
+      Math.floor(Math.random() * this.sizeX),
+      Math.floor(Math.random() * this.sizeY),
+      Math.floor(Math.random() * this.sizeZ),
+    ];
+  }
+}
+
+function cellAdd(cell, offset) { return [cell[0]+offset[0], cell[1]+offset[1], cell[2]+offset[2]]; }
+
+class Pipe {
+  constructor(startCell, startDirection, color, maxSegments, radius, grid, sphereInstances) {
+    this.currentCell = startCell;
+    this.currentDirection = startDirection;
+    this.color = color;
+    this.maxSegments = maxSegments;
+    this.radius = radius;
+    this.segmentsGrown = 0;
+    this.isAlive = true;
+
+    grid.occupy(startCell);
+    sphereInstances.push(this.createSphereInstance(grid.cellToWorld(startCell)));
+  }
+
+  tryGrow(grid, cylinderInstances, sphereInstances) {
+    if (!this.isAlive) return false;
+
+    if (this.segmentsGrown >= this.maxSegments) {
+      this.isAlive = false;
+      return false;
+    }
+
+    const turnProbability = 0.2;
+    const wantsTurn = Math.random() < turnProbability;
+
+    let chosen = wantsTurn
+      ? (this.tryPerpendicular(grid) ?? this.tryStraight(grid))
+      : (this.tryStraight(grid) ?? this.tryPerpendicular(grid));
+
+    if (chosen === null || chosen === undefined) {
+      this.isAlive = false;
+      sphereInstances.push(this.createSphereInstance(grid.cellToWorld(this.currentCell)));
+      return false;
+    }
+
+    const nextDirection = chosen;
+    const nextCell = cellAdd(this.currentCell, DIR_OFFSET[nextDirection]);
+
+    grid.occupy(nextCell);
+
+    const startWorld = grid.cellToWorld(this.currentCell);
+    const endWorld = grid.cellToWorld(nextCell);
+    cylinderInstances.push(this.createCylinderInstance(startWorld, nextDirection, grid.cellSize));
+
+    if (nextDirection !== this.currentDirection) {
+      sphereInstances.push(this.createSphereInstance(startWorld));
+    }
+
+    this.currentCell = nextCell;
+    this.currentDirection = nextDirection;
+    this.segmentsGrown++;
+
+    if (this.segmentsGrown >= this.maxSegments) {
+      this.isAlive = false;
+      sphereInstances.push(this.createSphereInstance(endWorld));
+    }
+
+    return this.isAlive;
+  }
+
+  tryStraight(grid) {
+    const candidateCell = cellAdd(this.currentCell, DIR_OFFSET[this.currentDirection]);
+    if (grid.isInBounds(candidateCell) && !grid.isOccupied(candidateCell)) {
+      return this.currentDirection;
+    }
+    return null;
+  }
+
+  tryPerpendicular(grid) {
+    const candidates = shuffle(dirPerpendicular(this.currentDirection));
+    for (const candidate of candidates) {
+      const candidateCell = cellAdd(this.currentCell, DIR_OFFSET[candidate]);
+      if (grid.isInBounds(candidateCell) && !grid.isOccupied(candidateCell)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  createCylinderInstance(startWorld, direction, length) {
+    const world = mat4Multiply(
+      mat4Multiply(mat4Translate(startWorld[0], startWorld[1], startWorld[2]), dirRotationMatrix(direction)),
+      mat4Scale(this.radius, this.radius, length)
+    );
+    return { world, color: this.color };
+  }
+
+  createSphereInstance(pos) {
+    const world = mat4Multiply(
+      mat4Translate(pos[0], pos[1], pos[2]),
+      mat4Scale(this.radius, this.radius, this.radius)
+    );
+    return { world, color: this.color };
+  }
+}
+
+class PipeSimulation {
+  static BASE_GROWTH_INTERVAL = 0.06;
+  static RESPAWN_DELAY_MIN = 0.3;
+  static RESPAWN_DELAY_MAX = 1.0;
+  static RESET_INTERVAL = 60;
+  static MIN_SEGMENTS = 40;
+  static MAX_SEGMENTS = 140;
+  static MAX_SPAWN_ATTEMPTS = 64;
+
+  constructor(grid, pipeRadius, targetPipeCount, growthSpeedPercent = 100) {
+    this.grid = grid;
+    this.pipeRadius = pipeRadius;
+    this.targetPipeCount = targetPipeCount;
+    this.growthInterval = PipeSimulation.BASE_GROWTH_INTERVAL / (growthSpeedPercent / 100);
+
+    this.pipes = [];
+    this.pendingRespawnDelays = [];
+    this.growthTimer = 0;
+    this.resetTimer = 0;
+
+    this.cylinderInstances = [];
+    this.sphereInstances = [];
+
+    for (let i = 0; i < this.targetPipeCount; i++) this.spawnPipe();
+  }
+
+  update(deltaTime) {
+    this.resetTimer += deltaTime;
+    if (this.resetTimer >= PipeSimulation.RESET_INTERVAL) {
+      this.resetScene();
+      return;
+    }
+
+    for (let i = this.pendingRespawnDelays.length - 1; i >= 0; i--) {
+      const remaining = this.pendingRespawnDelays[i] - deltaTime;
+      if (remaining <= 0) {
+        this.pendingRespawnDelays.splice(i, 1);
+        this.spawnPipe();
+      } else {
+        this.pendingRespawnDelays[i] = remaining;
+      }
+    }
+
+    this.growthTimer += deltaTime;
+    while (this.growthTimer >= this.growthInterval) {
+      this.growthTimer -= this.growthInterval;
+      this.growAllPipes();
+    }
+  }
+
+  growAllPipes() {
+    for (let i = this.pipes.length - 1; i >= 0; i--) {
+      const pipe = this.pipes[i];
+      const stillAlive = pipe.tryGrow(this.grid, this.cylinderInstances, this.sphereInstances);
+      if (!stillAlive) {
+        this.pipes.splice(i, 1);
+        const delay = PipeSimulation.RESPAWN_DELAY_MIN + Math.random() * (PipeSimulation.RESPAWN_DELAY_MAX - PipeSimulation.RESPAWN_DELAY_MIN);
+        this.pendingRespawnDelays.push(delay);
+      }
+    }
+  }
+
+  spawnPipe() {
+    for (let attempt = 0; attempt < PipeSimulation.MAX_SPAWN_ATTEMPTS; attempt++) {
+      const cell = this.grid.randomCell();
+      if (this.grid.isOccupied(cell)) continue;
+
+      const direction = ALL_DIRECTIONS[Math.floor(Math.random() * ALL_DIRECTIONS.length)];
+      const maxSegments = PipeSimulation.MIN_SEGMENTS + Math.floor(Math.random() * (PipeSimulation.MAX_SEGMENTS - PipeSimulation.MIN_SEGMENTS + 1));
+      const color = PALETTE[Math.floor(Math.random() * PALETTE.length)];
+      const pipe = new Pipe(cell, direction, color, maxSegments, this.pipeRadius, this.grid, this.sphereInstances);
+      this.pipes.push(pipe);
+      return;
+    }
+  }
+
+  resetScene() {
+    this.resetTimer = 0;
+    this.growthTimer = 0;
+    this.pipes = [];
+    this.pendingRespawnDelays = [];
+    this.grid.clear();
+    this.cylinderInstances = [];
+    this.sphereInstances = [];
+
+    for (let i = 0; i < this.targetPipeCount; i++) this.spawnPipe();
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Camera (mirrors Camera.cs)                                             */
+/* ---------------------------------------------------------------------- */
+
+class Camera {
+  constructor() {
+    this.center = [0, 0, 0];
+    this.radiusX = 20; this.radiusZ = 20;
+    this.elevation = 4;
+    this.tiltDegrees = 18;
+    this.orbitOffset = [0, 0, 0];
+    this.orbitSpeedRadiansPerSecond = 0.08;
+    this.elapsedSeconds = 0;
+    this.eye = [0, 0, 0];
+  }
+
+  update(deltaTime) {
+    this.elapsedSeconds += deltaTime;
+    const angle = this.elapsedSeconds * this.orbitSpeedRadiansPerSecond;
+    const localX = Math.sin(angle) * this.radiusX;
+    const localZ = Math.cos(angle) * this.radiusZ;
+
+    const tiltRadians = (this.tiltDegrees * Math.PI) / 180;
+    const c = Math.cos(tiltRadians), s = Math.sin(tiltRadians);
+    const tiltedX = localX * c;
+    const tiltedY = localX * s;
+    const tiltedZ = localZ;
+
+    const orbitCenter = [this.center[0] + this.orbitOffset[0], this.center[1] + this.orbitOffset[1], this.center[2] + this.orbitOffset[2]];
+    this.eye = [
+      orbitCenter[0] + tiltedX,
+      orbitCenter[1] + tiltedY + this.elevation,
+      orbitCenter[2] + tiltedZ,
+    ];
+  }
+
+  getViewProjection(aspectRatio) {
+    const view = mat4LookAt(this.eye, this.center, [0, 1, 0]);
+    const proj = mat4Perspective(Math.PI / 4, aspectRatio, 0.1, 500);
+    return mat4Multiply(proj, view);
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+/* WebGL setup                                                            */
+/* ---------------------------------------------------------------------- */
+
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl2", { antialias: true });
+if (!gl) {
+  document.body.innerHTML = "<p style='color:#fff;font-family:sans-serif;padding:2em'>WebGL2 is required to render this scene.</p>";
+  throw new Error("WebGL2 not supported");
+}
+
+const SHADOW_MAP_SIZE = 2048;
+
+function compileShader(type, source) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+
+function createProgram(vsSource, fsSource) {
+  const vs = compileShader(gl.VERTEX_SHADER, vsSource);
+  const fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program));
+  }
+  return program;
+}
+
+const mainVS = `#version 300 es
+in vec3 aPosition;
+in vec3 aNormal;
+in vec4 aWorld0;
+in vec4 aWorld1;
+in vec4 aWorld2;
+in vec4 aWorld3;
+in vec4 aColor;
+
+uniform mat4 uViewProjection;
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec4 vColor;
+
+void main() {
+  mat4 world = mat4(aWorld0, aWorld1, aWorld2, aWorld3);
+  vec4 worldPos = world * vec4(aPosition, 1.0);
+  gl_Position = uViewProjection * worldPos;
+  vWorldPos = worldPos.xyz;
+  vNormal = mat3(world) * aNormal;
+  vColor = aColor;
+}
+`;
+
+const mainFS = `#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec4 vColor;
+
+uniform vec3 uLightPos;
+uniform vec3 uLightDir1;
+uniform vec3 uCameraPos;
+uniform float uShadowsEnabled;
+uniform mat4 uLightViewProjection;
+uniform sampler2DShadow uShadowMap;
+
+out vec4 fragColor;
+
+float sampleShadow(vec3 worldPos) {
+  vec4 lightClip = uLightViewProjection * vec4(worldPos, 1.0);
+  lightClip.xyz /= lightClip.w;
+  vec3 uv = lightClip.xyz * 0.5 + 0.5;
+
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || uv.z > 1.0 || uv.z < 0.0) {
+    return 1.0;
+  }
+
+  const float bias = 0.0015;
+  return texture(uShadowMap, vec3(uv.xy, uv.z - bias));
+}
+
+void main() {
+  vec3 n = normalize(vNormal);
+  vec3 viewDir = normalize(uCameraPos - vWorldPos);
+
+  vec3 toLight = uLightPos - vWorldPos;
+  float lightDist = length(toLight);
+  vec3 l0 = toLight / max(lightDist, 0.0001);
+  vec3 l1 = normalize(-uLightDir1);
+
+  float ndl0 = clamp(dot(n, l0), 0.0, 1.0);
+  float ndl1 = clamp(dot(n, l1), 0.0, 1.0);
+
+  const float lightRange = 100.0;
+  const float lightIntensity = 1.6;
+  float attenuation = clamp(1.0 - (lightDist * lightDist) / (lightRange * lightRange), 0.0, 1.0) * lightIntensity;
+
+  float shadow = uShadowsEnabled > 0.5 ? sampleShadow(vWorldPos) : 1.0;
+
+  float hemi = n.y * 0.5 + 0.5;
+  vec3 ambient = mix(vec3(0.16, 0.15, 0.16), vec3(0.38, 0.40, 0.47), hemi);
+
+  vec3 diffuse = vColor.rgb * (ambient + ndl0 * attenuation * shadow + ndl1 * 0.3);
+
+  vec3 h0 = normalize(l0 + viewDir);
+  float spec0 = pow(clamp(dot(n, h0), 0.0, 1.0), 64.0) * ndl0 * attenuation * shadow;
+  vec3 specColor = mix(vec3(1.0), vColor.rgb, 0.15);
+  vec3 specular = specColor * spec0 * 1.5;
+
+  fragColor = vec4(clamp(diffuse + specular, 0.0, 1.0), 1.0);
+}
+`;
+
+const shadowVS = `#version 300 es
+in vec3 aPosition;
+in vec4 aWorld0;
+in vec4 aWorld1;
+in vec4 aWorld2;
+in vec4 aWorld3;
+
+uniform mat4 uLightViewProjection;
+
+void main() {
+  mat4 world = mat4(aWorld0, aWorld1, aWorld2, aWorld3);
+  vec4 worldPos = world * vec4(aPosition, 1.0);
+  gl_Position = uLightViewProjection * worldPos;
+}
+`;
+
+const shadowFS = `#version 300 es
+precision highp float;
+void main() {
+}
+`;
+
+const mainProgram = createProgram(mainVS, mainFS);
+const shadowProgram = createProgram(shadowVS, shadowFS);
+
+const mainLoc = {
+  aPosition: gl.getAttribLocation(mainProgram, "aPosition"),
+  aNormal: gl.getAttribLocation(mainProgram, "aNormal"),
+  aWorld0: gl.getAttribLocation(mainProgram, "aWorld0"),
+  aWorld1: gl.getAttribLocation(mainProgram, "aWorld1"),
+  aWorld2: gl.getAttribLocation(mainProgram, "aWorld2"),
+  aWorld3: gl.getAttribLocation(mainProgram, "aWorld3"),
+  aColor: gl.getAttribLocation(mainProgram, "aColor"),
+  uViewProjection: gl.getUniformLocation(mainProgram, "uViewProjection"),
+  uLightPos: gl.getUniformLocation(mainProgram, "uLightPos"),
+  uLightDir1: gl.getUniformLocation(mainProgram, "uLightDir1"),
+  uCameraPos: gl.getUniformLocation(mainProgram, "uCameraPos"),
+  uShadowsEnabled: gl.getUniformLocation(mainProgram, "uShadowsEnabled"),
+  uLightViewProjection: gl.getUniformLocation(mainProgram, "uLightViewProjection"),
+  uShadowMap: gl.getUniformLocation(mainProgram, "uShadowMap"),
+};
+
+const shadowLoc = {
+  aPosition: gl.getAttribLocation(shadowProgram, "aPosition"),
+  aWorld0: gl.getAttribLocation(shadowProgram, "aWorld0"),
+  aWorld1: gl.getAttribLocation(shadowProgram, "aWorld1"),
+  aWorld2: gl.getAttribLocation(shadowProgram, "aWorld2"),
+  aWorld3: gl.getAttribLocation(shadowProgram, "aWorld3"),
+  uLightViewProjection: gl.getUniformLocation(shadowProgram, "uLightViewProjection"),
+};
+
+// Instance record layout in the interleaved instance buffer: mat4 world (16 floats) + vec4 color (4 floats) = 20 floats
+const INSTANCE_FLOATS = 20;
+const INSTANCE_STRIDE = INSTANCE_FLOATS * 4;
+
+function createGpuMesh(meshData) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, meshData.vertices, gl.STATIC_DRAW);
+
+  const vertexStride = 6 * 4; // position(3) + normal(3), floats
+  gl.enableVertexAttribArray(mainLoc.aPosition);
+  gl.vertexAttribPointer(mainLoc.aPosition, 3, gl.FLOAT, false, vertexStride, 0);
+  if (mainLoc.aNormal >= 0) {
+    gl.enableVertexAttribArray(mainLoc.aNormal);
+    gl.vertexAttribPointer(mainLoc.aNormal, 3, gl.FLOAT, false, vertexStride, 12);
+  }
+
+  const ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, meshData.indices, gl.STATIC_DRAW);
+
+  const instanceBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+  setupInstanceAttribs(mainLoc);
+
+  gl.bindVertexArray(null);
+
+  // Separate VAO for the shadow pass (same vertex/index/instance buffers, different attrib set).
+  const shadowVao = gl.createVertexArray();
+  gl.bindVertexArray(shadowVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.enableVertexAttribArray(shadowLoc.aPosition);
+  gl.vertexAttribPointer(shadowLoc.aPosition, 3, gl.FLOAT, false, vertexStride, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+  setupInstanceAttribs(shadowLoc);
+  gl.bindVertexArray(null);
+
+  return { vao, shadowVao, instanceBuffer, indexCount: meshData.indices.length, instanceCapacity: 0 };
+}
+
+function setupInstanceAttribs(loc) {
+  const attribs = [
+    [loc.aWorld0, 0], [loc.aWorld1, 16], [loc.aWorld2, 32], [loc.aWorld3, 48],
+  ];
+  for (const [location, byteOffset] of attribs) {
+    if (location < 0) continue;
+    gl.enableVertexAttribArray(location);
+    gl.vertexAttribPointer(location, 4, gl.FLOAT, false, INSTANCE_STRIDE, byteOffset);
+    gl.vertexAttribDivisor(location, 1);
+  }
+  if (loc.aColor !== undefined && loc.aColor >= 0) {
+    gl.enableVertexAttribArray(loc.aColor);
+    gl.vertexAttribPointer(loc.aColor, 4, gl.FLOAT, false, INSTANCE_STRIDE, 64);
+    gl.vertexAttribDivisor(loc.aColor, 1);
+  }
+}
+
+function uploadInstances(gpuMesh, instances) {
+  const count = instances.length;
+  const data = new Float32Array(count * INSTANCE_FLOATS);
+  for (let i = 0; i < count; i++) {
+    const base = i * INSTANCE_FLOATS;
+    data.set(instances[i].world, base);
+    const c = instances[i].color;
+    data[base + 16] = c[0];
+    data[base + 17] = c[1];
+    data[base + 18] = c[2];
+    data[base + 19] = 1.0;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, gpuMesh.instanceBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  return count;
+}
+
+const cylinderMesh = createGpuMesh(createCylinderMesh());
+const sphereMesh = createGpuMesh(createSphereMesh());
+
+// Shadow map framebuffer (depth-only, hardware comparison sampling).
+const shadowTexture = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, shadowTexture);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+gl.bindTexture(gl.TEXTURE_2D, null);
+
+const shadowFbo = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTexture, 0);
+gl.drawBuffers([gl.NONE]);
+gl.readBuffer(gl.NONE);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+/* ---------------------------------------------------------------------- */
+/* Scene setup (mirrors Program.cs)                                       */
+/* ---------------------------------------------------------------------- */
+
+const cellSize = 1.5;
+const grid = new GridOccupancy(20, 20, 20, cellSize);
+const radius = cellSize * 0.25;
+
+const camera = new Camera();
+camera.center = [0, 0, 0];
+camera.radiusX = grid.sizeX * cellSize * 1.3;
+camera.radiusZ = grid.sizeZ * cellSize * 0.95;
+camera.tiltDegrees = 24;
+camera.elevation = grid.sizeY * cellSize * 0.2;
+camera.orbitOffset = [grid.sizeX * cellSize * 0.48, 0, -grid.sizeZ * cellSize * 0.34];
+
+const lightPos = [0, 55, 0];
+const lightView = mat4LookAt(lightPos, [0, 0, 0], [0, 0, 1]);
+const lightProjection = mat4Perspective((70 * Math.PI) / 180, 1, 1, 120);
+const lightViewProjection = mat4Multiply(lightProjection, lightView);
+const fillLightDir = vec3Normalize([0.6, 0.2, -0.4]);
+
+const settings = { pipeCount: 6, growthSpeedPercent: 100, shadowsEnabled: true };
+
+const simulation = new PipeSimulation(grid, radius, settings.pipeCount, settings.growthSpeedPercent);
+
+/* ---------------------------------------------------------------------- */
+/* Render loop                                                            */
+/* ---------------------------------------------------------------------- */
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const width = Math.floor(window.innerWidth * dpr);
+  const height = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+}
+window.addEventListener("resize", resize);
+resize();
+
+function drawMesh(gpuMesh, instances, forShadow) {
+  if (instances.length === 0) return;
+  const count = uploadInstances(gpuMesh, instances);
+  gl.bindVertexArray(forShadow ? gpuMesh.shadowVao : gpuMesh.vao);
+  gl.drawElementsInstanced(gl.TRIANGLES, gpuMesh.indexCount, gl.UNSIGNED_SHORT, 0, count);
+  gl.bindVertexArray(null);
+}
+
+let lastTime = performance.now();
+
+function frame(now) {
+  let deltaTime = (now - lastTime) / 1000;
+  lastTime = now;
+  deltaTime = Math.min(deltaTime, 0.1); // avoid huge catch-up jumps after a tab was backgrounded
+
+  resize();
+
+  camera.update(deltaTime);
+  simulation.update(deltaTime);
+
+  const aspect = canvas.height > 0 ? canvas.width / canvas.height : 1;
+  const viewProjection = camera.getViewProjection(aspect);
+
+  const cylinderInstances = simulation.cylinderInstances;
+  const sphereInstances = simulation.sphereInstances;
+
+  if (settings.shadowsEnabled) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+    gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(shadowProgram);
+    gl.uniformMatrix4fv(shadowLoc.uLightViewProjection, false, lightViewProjection);
+    drawMesh(cylinderMesh, cylinderInstances, true);
+    drawMesh(sphereMesh, sphereInstances, true);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LESS);
+  gl.disable(gl.CULL_FACE);
+
+  gl.useProgram(mainProgram);
+  gl.uniformMatrix4fv(mainLoc.uViewProjection, false, viewProjection);
+  gl.uniformMatrix4fv(mainLoc.uLightViewProjection, false, lightViewProjection);
+  gl.uniform3fv(mainLoc.uLightPos, lightPos);
+  gl.uniform3fv(mainLoc.uLightDir1, fillLightDir);
+  gl.uniform3fv(mainLoc.uCameraPos, camera.eye);
+  gl.uniform1f(mainLoc.uShadowsEnabled, settings.shadowsEnabled ? 1 : 0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, shadowTexture);
+  gl.uniform1i(mainLoc.uShadowMap, 0);
+
+  drawMesh(cylinderMesh, cylinderInstances, false);
+  drawMesh(sphereMesh, sphereInstances, false);
+
+  requestAnimationFrame(frame);
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
